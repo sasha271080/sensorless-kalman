@@ -1450,7 +1450,8 @@ static float est_dt_s = 0.004f;   /* шаг оценки, ставится из 
    запись останавливается: иначе кольцо (1.14 с) успевает перезаписаться и
    в файл попали бы два разных отрезка времени вперемешку. */
 static LoopTrace_t loop_trace[LOOP_TRACE_N];
-static uint16_t     loop_trace_idx = 0u;   /* слот следующей записи = самый старый */
+static uint16_t     loop_trace_idx = 0u;   /* слот следующей записи */
+static uint16_t     loop_trace_cnt = 0u;   /* сколько записано, 0..LOOP_TRACE_N */
 volatile uint8_t    mc_trace_dump_req = 0u;
 
 /* Требование к размеру структуры: 256 x 14 = 3.5 КБ RAM. Если поле
@@ -1740,6 +1741,7 @@ static void speed_and_limits(uint32_t dt_us)
     tr->duty  = (uint16_t)mc_duty;
 
     loop_trace_idx = (uint16_t)((loop_trace_idx + 1u) % LOOP_TRACE_N);
+    if (loop_trace_cnt < LOOP_TRACE_N) loop_trace_cnt++;
   }
 }
 
@@ -1925,21 +1927,27 @@ static void cal_accum(uint32_t u, uint32_t i, int32_t w)
 #define EST_TUNE_I_MIN      0.45f    /* и ниже этого тока — тоже                  */
 #define EST_TUNE_STABLE_N   45u      /* длина окна стабильности, вызовов           */
 #define EST_TUNE_STABLE_RPM 10       /* шаг эталона за вызов, об/мин               */
+#define EST_TUNE_SPAN_RPM   40       /* размах эталона за всё окно, об/мин:        */
+                                     /* 200 мс при 40 об/мин — это дрейф 200 об/мин/с,
+                                        разгон быстрее считаем переходным процессом */
 #define EST_TUNE_GAIN       0.008f   /* шаг коррекции est_scale за окно            */
 
 /* --- EMA оценщика --------------------------------------------------------
-   Оценщик вызывается каждый такт контура скорости: ~225 Гц, то есть
-   4.44 мс на вызов. Коэффициент EMA задаётся через постоянную времени
-   alpha = dt / (tau + dt) — так пресеты не разъезжаются при смене SL.
-   Пресеты для сравнения по записям, рабочий — EST_EMA (1/80, tau ~0.36 с):
-   он проверен на стенде и меньше всех шумит в телеметрии.
-   ВНИМАНИЕ: 10 мс — практически без фильтра (2.25 вызова на постоянную),
-   оценка на ШИМ шумит на сотни оборотов; включать только для опытов. */
-#define EST_EMA_DT_S   0.00444f
-#define EST_EMA_35MS   (EST_EMA_DT_S / (0.035f + EST_EMA_DT_S))   /* ~1/8.9 */
-#define EST_EMA_20MS   (EST_EMA_DT_S / (0.020f + EST_EMA_DT_S))   /* ~1/5.5 */
-#define EST_EMA_10MS   (EST_EMA_DT_S / (0.010f + EST_EMA_DT_S))   /* ~1/3.3 */
-#define EST_EMA        0.0125f                                     /* 1/80 — по умолчанию */
+   Задаётся не коэффициентом, а ПОСТОЯННОЙ ВРЕМЕНИ в секундах: рабочий шаг
+   оценщика меняется командой SL, и жёстко прошитый alpha при смене SL
+   перестал бы соответствовать заявленному сглаживанию. Внутри est_rpm
+   коэффициент считается от фактического шага:
+       alpha = dt / (tau + dt)
+   где dt — тот самый est_dt_s, что передан из контура.
+   Рабочий пресет — EST_EMA_TAU (tau 0.355 с): при 225 Гц это ровно 1/80,
+   проверено на стенде. Остальные — для сравнения по записям.
+   ВНИМАНИЕ: tau 10 мс при 225 Гц — практически без фильтра (2.25 вызова на
+   постоянную), оценка на ШИМ шумит на сотни оборотов; только для опытов. */
+#define EST_EMA_35MS   0.035f        /* tau, с */
+#define EST_EMA_20MS   0.020f
+#define EST_EMA_10MS   0.010f
+#define EST_EMA_1_80   0.355f        /* 1/80 при 225 Гц — рабочий, проверен */
+#define EST_EMA_TAU    EST_EMA_1_80
 
 /* Токи 0.55..2.40 А; крайние точки — продолжение линейного участка
    (ниже 0.55 kФ ~ 0.0176*I, выше 2.14 — то же с насыщением). */
@@ -1971,10 +1979,14 @@ static float est_kphi(float i)
 static int32_t est_rpm(int32_t u, int32_t i_cnt)
 {
   /* EMA по напряжению и току: на ШИМ оба шумят, сырые значения дают
-     разброс в сотни оборотов. Коэффициент — EST_EMA (по умолчанию 1/80,
-     постоянная времени ~0.36 с при 225 Гц). */
-  est_u_f += ((float)u - est_u_f) * EST_EMA;
-  est_i_f += ((float)i_cnt - est_i_f) * EST_EMA;
+     разброс в сотни оборотов. Коэффициент считается от ФАКТИЧЕСКОГО шага
+     оценщика (est_dt_s выставляет контур): при 225 Гц и tau = 0.355 с это
+     ровно 1/80, а при смене SL постоянная времени остаётся той же. */
+  float alpha = est_dt_s / (EST_EMA_TAU + est_dt_s);
+  if (alpha < 0.001f) alpha = 0.001f;
+  if (alpha > 0.5f)   alpha = 0.5f;          /* предохранитель: без фильтра нельзя */
+  est_u_f += ((float)u - est_u_f) * alpha;
+  est_i_f += ((float)i_cnt - est_i_f) * alpha;
   float i = est_i_f / 834.0f;
   if (i < EST_I_MIN) return 0;
   float e = est_u_f - EST_R_OHM * i;
@@ -2017,22 +2029,43 @@ static int32_t est_rpm(int32_t u, int32_t i_cnt)
   /* --- подстройка по энкодеру ------------------------------------------
      Эталон — только независимая цепочка от энкодера (mc_rpm_enc), иначе
      модель в режиме «модель» учится у самой себя.
-     Стабильность считается ОКНОМ, а не одним вызовом: 45 вызовов подряд
-     (200 мс при 225 Гц) с шагом эталона меньше 10 об/мин. Счётчик
-     est_stable_cnt обнуляется на любом выходе из окна — при разгоне,
-     торможении, набросе нагрузки или сбое энкодера, — поэтому коррекция
-     идёт только по установившемуся режиму. */
+     Стабильность — ОКНО в 45 вызовов (200 мс при 225 Гц), и внутри окна
+     контролируются ДВЕ величины:
+       dw   — шаг эталона между соседними вызовами (< 10 об/мин): отсекает
+              одиночный выброс энкодера;
+       span — размах эталона за всё окно (< 40 об/мин): отсекает медленный
+              разгон. Одного dw для этого мало: при разгоне 1000 об/мин/с
+              шаг между вызовами всего ~4.4 об/мин, все 45 проверок пройдут,
+              а за окно скорость уйдёт на ~200 об/мин. Раньше подстройка
+              училась на таких участках и уводила kФ.
+     Любое нарушение обнуляет счётчик, окно начинается заново с текущего
+     отсчёта. После коррекции счётчик тоже обнуляется. */
   {
     static uint16_t est_stable_cnt = 0;
+    static int32_t  est_win_min = 0, est_win_max = 0;
     int32_t ref = mc_rpm_enc;
     int32_t dw  = ref - est_prev;
     if (dw < 0) dw = -dw;
 
-    if (ref > EST_TUNE_W_MIN && i > EST_TUNE_I_MIN && dw < EST_TUNE_STABLE_RPM)
+    if (ref <= EST_TUNE_W_MIN || i <= EST_TUNE_I_MIN || dw >= EST_TUNE_STABLE_RPM)
     {
-      if (est_stable_cnt < EST_TUNE_STABLE_N) est_stable_cnt++;
+      est_stable_cnt = 0u;                 /* окно порвано */
+    }
+    else if (est_stable_cnt == 0u)
+    {
+      est_win_min = est_win_max = ref;     /* начало окна */
+      est_stable_cnt = 1u;
+    }
+    else
+    {
+      if (ref < est_win_min) est_win_min = ref;
+      if (ref > est_win_max) est_win_max = ref;
 
-      if (est_stable_cnt >= EST_TUNE_STABLE_N)
+      if ((est_win_max - est_win_min) > EST_TUNE_SPAN_RPM)
+      {
+        est_stable_cnt = 0u;               /* разъехались — окно с нуля */
+      }
+      else if (++est_stable_cnt >= EST_TUNE_STABLE_N)
       {
         float err = ((float)w - (float)ref) / (float)ref;
         if (err > -0.25f && err < 0.25f)
@@ -2045,7 +2078,6 @@ static int32_t est_rpm(int32_t u, int32_t i_cnt)
         est_stable_cnt = 0u;
       }
     }
-    else est_stable_cnt = 0u;
 
     est_prev = ref;
   }
@@ -2204,14 +2236,26 @@ static void trace_dump_step(void)
 {
   static char    tbuf[2][TRACE_LINE_MAX];
   static uint8_t talt = 0u;
-  static uint16_t tpos = 0u;
+  static uint16_t tpos = 0u;      /* сколько строк уже отдано */
+  static uint16_t tstart = 0u;    /* первый по времени отсчёт */
+  static uint16_t tcount = 0u;    /* сколько отсчётов было в кольце на момент TD */
   static uint8_t  trun = 0u;
 
   if (!mc_trace_dump_req) { trun = 0u; return; }
 
-  if (!trun) { trun = 1u; tpos = 0u; }
+  if (!trun)
+  {
+    /* Старт выгрузки: фиксируем объём и начало. Счётчик заполненности нужен,
+       потому что до первого заполнения кольца там ещё нули — без него в файл
+       ушли бы 256 строк, половина из которых мусор от старта платы. */
+    tcount = loop_trace_cnt;
+    if (tcount == 0u) { mc_trace_dump_req = 0; trun = 0; return; }
+    tstart = (uint16_t)((loop_trace_idx + LOOP_TRACE_N - tcount) % LOOP_TRACE_N);
+    tpos = 0u;
+    trun = 1u;
+  }
 
-  const LoopTrace_t *tr = &loop_trace[(loop_trace_idx + tpos) % LOOP_TRACE_N];
+  const LoopTrace_t *tr = &loop_trace[(tstart + tpos) % LOOP_TRACE_N];
 
   int len = snprintf(tbuf[talt], TRACE_LINE_MAX, "T,%u,%d,%d,%d,%d,%d,%d,%u;\r\n",
                      (unsigned)tpos, (int)tr->u, (int)tr->i,
@@ -2224,7 +2268,7 @@ static void trace_dump_step(void)
 
   talt ^= 1u;
 
-  if (++tpos >= LOOP_TRACE_N)    /* кольцо отдано целиком */
+  if (++tpos >= tcount)          /* отдано всё, что было записано */
   {
     mc_trace_dump_req = 0;
     trun = 0;
