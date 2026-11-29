@@ -2160,6 +2160,7 @@ static void telemetry(void)
       "\"nc\":%u,\"nt\":%lu,\"nm\":%lu,"
       "\"tg\":%ld,\"rmp\":%ld,\"rs\":%u,\"rn\":%u,\"ht\":%u,"
       "\"uav\":%lu,\"iav\":%lu,\"wav\":%lu,\"west\":%ld,\"ksc\":%lu,\"sp\":%u,\"sps\":%u,\"st\":%u,"
+      "\"swant\":%ld,\"sint\":%ld,"
       "\"kl\":\"%s;%s\"}\r\n",
       (long)mc_i_meas, (unsigned long)mc_rms, (unsigned long)mc_pot_raw, (unsigned long)tq_pot_raw,
       (long)mc_rpm_meas, (long)mc_rpm_set,
@@ -2196,6 +2197,7 @@ static void telemetry(void)
       (long)rpm_target, (long)rpm_ramp, (unsigned)rst_src, (unsigned)rst_cnt, (unsigned)hw_cnt,
       (unsigned long)cal_u, (unsigned long)cal_i, (unsigned long)cal_w, (long)west,
       (unsigned long)(est_scale * 1000.0f), (unsigned)spd_act, (unsigned)spd_src, (unsigned)cal_st,
+      (long)sp_want, (long)sp_integral_fx,
       kl1, kl2);
 
     if (len > 0 && len < (int)sizeof(sbuf[0]))
@@ -2389,6 +2391,11 @@ void mc_task(void)
     pwm_apply(0);
     ci_integral_fx = 0;
     sp_integral_fx = 0;
+    /* Уставку внешнего контура тоже в ноль: иначе RS или авторестарт по OC
+       вернулись бы со старой уставкой, и slew потащил бы ток к ней сразу
+       после снятия защиты. */
+    sp_want = 0;
+    i_ref_slew = 0;
 
     /* Авторестарт ТОЛЬКО для перегрузки по току в режиме 0. Пик, I^2t,
        обрыв энкодера и разгон — защёлки, снимаются командой RS или
@@ -2426,6 +2433,10 @@ void mc_task(void)
       ci_integral_fx = 0;
       sp_integral_fx = 0;
       mc_i_ref = 0;
+      /* Пока режим разомкнут, уставка контура не должна хранить прежнее
+         значение: при выходе из OL первый же такт потянул бы ток к ней. */
+      sp_want = 0;
+      i_ref_slew = 0;
       continue;          /* не return: мы внутри цикла по блокам АЦП */
     }
 
@@ -2452,6 +2463,15 @@ void mc_task(void)
     /* Режим 2 (тест): защиты отключены, но ток всё равно физически
        ограничен внутренним контуром — по построению, а не таймером */
     if (current_prot_mode == 2) i_max = (int32_t)(current_limit_set * 2u);
+
+    /* --- Быстрый клип уставки по пределу тока ---------------------------
+       speed_loop() и прямая связь считаются раз в 4.44 мс, а i_max может
+       уменьшиться между их вызовами (ручка PA3, команда CL, смена режима).
+       Без клипа здесь уставка жила бы выше предела до следующего такта
+       контура. Ограничиваем и удерживаемую sp_want, и текущий выход slew:
+       вверх это ничего не поднимает, только не даёт превысить предел. */
+    if (sp_want > i_max) sp_want = i_max;
+    if (i_ref_slew > i_max) i_ref_slew = i_max;
 
     if (tq_mode)
     {
