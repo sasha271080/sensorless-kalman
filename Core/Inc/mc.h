@@ -255,6 +255,7 @@ typedef struct
 } LoopTrace_t;      /* sizeof == 16 */
 
 extern volatile uint8_t mc_trace_dump_req;   /* TD — запрос выгрузки трассы */
+void     mc_trace_arm(void);                 /* TD1 — взвести трассу на событие */
 
 
 extern char     mc_cmd_log[4][20];
@@ -289,6 +290,7 @@ uint32_t mc_get_enc_duty(void);
 uint32_t mc_get_enc_glitch(void);
 uint32_t mc_get_enc_good(void);
 void     mc_speed_ref_reset(void);   /* сброс памяти контура при смене источника (SP) */
+uint32_t mc_stack_used(void);        /* фактический максимум стека, байт */
 
 extern volatile uint16_t mc_adc_buf[ADC_BUF_LEN];
 
