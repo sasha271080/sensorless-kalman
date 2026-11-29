@@ -1453,12 +1453,12 @@ static void speed_and_limits(uint32_t dt_us)
      и регулятор успевает за просадкой, а не догоняет её «буграми» тока. */
   {
     static uint8_t est_div = 0;
-    if (++est_div >= 8u)
+    if (++est_div >= 1u)   /* каждый вызов контура: ~225 Гц вместо 28 */
     {
       est_div = 0u;
       uint32_t ue = (uint32_t)(((uint64_t)mc_duty * line_voltage * 141ULL) / 1000ULL / 100ULL);
       int32_t ie = (mc_i_meas < 0) ? -mc_i_meas : mc_i_meas;
-      est_dt_s = (float)dt_us * 8.0f / 1000000.0f;
+      est_dt_s = (float)dt_us / 1000000.0f;
       mc_rpm_est = est_rpm((int32_t)ue, ie);
     }
   }
@@ -1910,8 +1910,8 @@ static int32_t est_rpm(int32_t u, int32_t i_cnt)
 {
   /* EMA по напряжению и току: на ШИМ оба шумят, сырые значения дают
      разброс в сотни оборотов. Коэффициент 1/4 — примерно 4 кадра. */
-  est_u_f += ((float)u - est_u_f) * 0.015f;   /* ~1/64: при вызове сотни раз в секунду даёт те же 0.3-0.4 с, что раньше 1/4 при 10 Гц */
-  est_i_f += ((float)i_cnt - est_i_f) * 0.015f;
+  est_u_f += ((float)u - est_u_f) * 0.0125f;   /* ~1/80: при 225 Гц постоянная времени около 0.35 с */
+  est_i_f += ((float)i_cnt - est_i_f) * 0.0125f;
   float i = est_i_f / 834.0f;
   if (i < EST_I_MIN) return 0;
   float e = est_u_f - EST_R_OHM * i;
@@ -1938,7 +1938,7 @@ static int32_t est_rpm(int32_t u, int32_t i_cnt)
   {
     float t_em = est_kphi(i) * i * 9.5493f;
     float t_fr = EST_C_FRIC * kal_w * 0.10472f;
-    if (EST_USE_MECH) kal_w += (t_em - t_fr) / EST_J * est_dt_s;
+    if (EST_USE_MECH) kal_w += (t_em - t_fr) / EST_J * est_dt_s * 9.5493f;   /* рад/с -> об/мин */
     if (kal_w < 0.0f) kal_w = 0.0f;
   }
   kal_p += KAL_Q;                          /* предсказание: неопределённость растёт */
@@ -1956,7 +1956,7 @@ static int32_t est_rpm(int32_t u, int32_t i_cnt)
      скорость установилась (шаг между кадрами меньше 25 об/мин) и ошибка
      в разумных пределах. Коэффициент 0.004 при 10 Гц даёт время
      сходимости порядка 25 секунд. */
-  int32_t ref = mc_rpm_meas;
+  int32_t ref = mc_rpm_enc;   /* эталон — только независимая цепочка от энкодера, иначе модель учится у себя */
   if (ref > 1500 && i > 0.45f)
   {
     int32_t dw = ref - est_prev;
