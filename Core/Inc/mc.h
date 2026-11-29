@@ -288,6 +288,7 @@ int32_t  mc_get_enc_spread_pct(void);
 uint32_t mc_get_enc_duty(void);
 uint32_t mc_get_enc_glitch(void);
 uint32_t mc_get_enc_good(void);
+void     mc_speed_ref_reset(void);   /* сброс памяти контура при смене источника (SP) */
 
 extern volatile uint16_t mc_adc_buf[ADC_BUF_LEN];
 

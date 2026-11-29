@@ -1110,6 +1110,14 @@ static int32_t i_ref_slew = 0;
    только i_ref_slew, который догоняет её с ограничением I_REF_SLEW_MAX.
    Обнуляется в control_reset(). */
 static int32_t sp_want = 0;
+static int32_t sp_want_pid = 0;   /* выход ПИД до прямой связи — для телеметрии */
+static int32_t sp_ff       = 0;   /* последняя добавка прямой связи             */
+
+/* Медленное среднее тока для прямой связи. Живёт в файловой области, а не
+   внутри ветки: при возврате из аварии, тяги или разомкнутого контура старое
+   среднее (например 1.5 А при фактическом нуле) дало бы добавку −0.5 А на
+   первом же такте и придержало пуск. Сбрасывается в control_reset(). */
+static int32_t i_ff_slow = 0;
 
 /* Мягкое выключение: при i_ref<=0 скважность убирается за ~8 циклов,
    а не обрывается одним шагом — ключ не запирается на пике тока.
@@ -1206,6 +1214,10 @@ static void control_reset(uint8_t src)
   i_ref_slew = 0;      /* уставка тока тоже с нуля, иначе первый тик
                           после сброса даст скачок на старом значении */
   sp_want = 0;         /* и удерживаемая уставка внешнего контура — тоже */
+  sp_want_pid = 0;
+  sp_ff = 0;
+  i_ff_slow = 0;       /* среднее тока: иначе первый такт даст добавку
+                          от прежнего тока при фактическом нуле */
   kp_mul = 1000; kd_mul = 1000;
   ripple_hold = 0;
   for (int i = 0; i < RIPPLE_WIN; i++) ripple_win[i] = 0;
@@ -1213,6 +1225,25 @@ static void control_reset(uint8_t src)
   tq_hold_us  = 0;
   tq_ramp_us  = mc_us();
   pwm_apply(0);
+}
+
+/* Сброс памяти контура при ЯВНОЙ смене источника скорости (команда SP).
+   Измеренные обороты меняются скачком: с энкодера на модель разница легко
+   даёт сотни об/мин, и без сброса интегратор с дифференциатором отрабатывают
+   этот скачок как настоящую ошибку — получается рывок уставки тока.
+   Уставку тока при этом НЕ обнуляем: sp_want продолжаем с фактического
+   i_ref_slew, чтобы вал не получил провал момента на переключении.
+   Автопереключение в режиме SP2 (энкодер замолчал) этот сброс не вызывает —
+   там решение принимается внутри контура и рывок нежелателен. */
+void mc_speed_ref_reset(void)
+{
+  sp_integral_fx = 0;
+  sp_err_prev_fx = 0;
+  sp_err_filt_fx = 0;
+  i_ff_slow = 0;
+  sp_ff = 0;
+  sp_want_pid = i_ref_slew;
+  sp_want     = i_ref_slew;
 }
 
 /* ==========================================================================
@@ -2160,7 +2191,7 @@ static void telemetry(void)
       "\"nc\":%u,\"nt\":%lu,\"nm\":%lu,"
       "\"tg\":%ld,\"rmp\":%ld,\"rs\":%u,\"rn\":%u,\"ht\":%u,"
       "\"uav\":%lu,\"iav\":%lu,\"wav\":%lu,\"west\":%ld,\"ksc\":%lu,\"sp\":%u,\"sps\":%u,\"st\":%u,"
-      "\"swant\":%ld,\"sint\":%ld,"
+      "\"swant\":%ld,\"sint\":%ld,\"wp\":%ld,\"ff\":%ld,"
       "\"kl\":\"%s;%s\"}\r\n",
       (long)mc_i_meas, (unsigned long)mc_rms, (unsigned long)mc_pot_raw, (unsigned long)tq_pot_raw,
       (long)mc_rpm_meas, (long)mc_rpm_set,
@@ -2198,6 +2229,7 @@ static void telemetry(void)
       (unsigned long)cal_u, (unsigned long)cal_i, (unsigned long)cal_w, (long)west,
       (unsigned long)(est_scale * 1000.0f), (unsigned)spd_act, (unsigned)spd_src, (unsigned)cal_st,
       (long)sp_want, (long)sp_integral_fx,
+      (long)sp_want_pid, (long)sp_ff,
       kl1, kl2);
 
     if (len > 0 && len < (int)sizeof(sbuf[0]))
@@ -2396,6 +2428,10 @@ void mc_task(void)
        после снятия защиты. */
     sp_want = 0;
     i_ref_slew = 0;
+    sp_want_pid = 0;
+    sp_ff = 0;
+    i_ff_slow = 0;      /* среднее тока — тоже, иначе после снятия защиты
+                           добавка утащит уставку вниз от прежнего тока */
 
     /* Авторестарт ТОЛЬКО для перегрузки по току в режиме 0. Пик, I^2t,
        обрыв энкодера и разгон — защёлки, снимаются командой RS или
@@ -2437,6 +2473,9 @@ void mc_task(void)
          значение: при выходе из OL первый же такт потянул бы ток к ней. */
       sp_want = 0;
       i_ref_slew = 0;
+      sp_want_pid = 0;
+      sp_ff = 0;
+      i_ff_slow = 0;
       continue;          /* не return: мы внутри цикла по блокам АЦП */
     }
 
@@ -2534,12 +2573,12 @@ void mc_task(void)
          связь работают только на slow_tick, а между обновлениями их
          решение удерживается в sp_want: медленная петля одна, на быстром
          такте остались только slew и контур тока. */
-      static int32_t i_ff_slow = 0;   /* медленное среднее тока для прямой связи */
-
       if (slow_tick)
       {
-        sp_want = speed_loop(mc_rpm_set, mc_rpm_meas, i_max,
-                             dt_us * (speed_loop_div ? speed_loop_div : 4u));
+        sp_want_pid = speed_loop(mc_rpm_set, mc_rpm_meas, i_max,
+                                 dt_us * (speed_loop_div ? speed_loop_div : 4u));
+        sp_want = sp_want_pid;
+        sp_ff   = 0;    /* добавки нет, если прямая связь не работает */
 
         /* --- Прямая связь по току --------------------------------------
            Наброс нагрузки виден по току раньше, чем по оборотам. Берём
@@ -2559,6 +2598,7 @@ void mc_task(void)
           int32_t dlim = (int32_t)(current_limit / 5u);   /* ±20 % предела */
           if (dfi >  dlim) dfi =  dlim;
           if (dfi < -dlim) dfi = -dlim;
+          sp_ff = dfi;      /* для телеметрии: вклад прямой связи отдельно от ПИД */
           sp_want += dfi;
           if (sp_want > (int32_t)current_limit) sp_want = (int32_t)current_limit;
           if (sp_want < 0) sp_want = 0;
