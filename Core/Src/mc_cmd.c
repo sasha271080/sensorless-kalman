@@ -284,6 +284,11 @@ void mc_cmd_parse(const uint8_t *buf, uint32_t len)
   if (match(buf, len, "ZD", 2)) { mc_zone_dump_req = 1; return; }
   /* EL — выдать журнал аварий: коды, время с запуска, обороты, ток, ШИМ */
   if (match(buf, len, "EL", 2)) { mc_trip_log_req = 1; return; }
+  /* TD — выдать кольцевую трассу контура: 256 отсчётов с частотой контура
+     (225 Гц, ~1.14 с). Уходит ТОЛЬКО в USB CDC строками "T,...": панель
+     ESP разбирает поток JSON и на посторонних строках ловит битые кадры,
+     поэтому в Wi-Fi мост трасса не попадает. */
+  if (match(buf, len, "TD", 2)) { mc_trace_dump_req = 1; return; }
   if (match(buf, len, "ZR", 2)) { mc_zones_default(); return; }
 
   if (buf[0] == 'Z' && len >= 4 && buf[1] >= '0' && buf[1] <= '9')

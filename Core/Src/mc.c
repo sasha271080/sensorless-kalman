@@ -1445,6 +1445,18 @@ static void process_block(const volatile uint16_t *buf)
 static int32_t est_rpm(int32_t u, int32_t i_cnt);
 static float est_dt_s = 0.004f;   /* шаг оценки, ставится из контура */
 
+/* --- Кольцо трассировки контура (см. LoopTrace_t в mc.h) ---------------
+   Пишется в конце speed_and_limits, то есть на 225 Гц. Пока идёт выгрузка,
+   запись останавливается: иначе кольцо (1.14 с) успевает перезаписаться и
+   в файл попали бы два разных отрезка времени вперемешку. */
+static LoopTrace_t loop_trace[LOOP_TRACE_N];
+static uint16_t     loop_trace_idx = 0u;   /* слот следующей записи = самый старый */
+volatile uint8_t    mc_trace_dump_req = 0u;
+
+/* Требование к размеру структуры: 256 x 14 = 3.5 КБ RAM. Если поле
+   добавят или тип поменяют — сборка упадёт здесь, а не на нехватке памяти. */
+typedef char loop_trace_size_check[(sizeof(LoopTrace_t) == 14u) ? 1 : -1];
+
 static void speed_and_limits(uint32_t dt_us)
 {
   int32_t rpm_enc = enc_read_rpm(dt_us);
@@ -1707,6 +1719,28 @@ static void speed_and_limits(uint32_t dt_us)
       soft_start += ss_step;
   }
   mc_rpm_set = mc_inverter_on ? rpm_ramp : rpm_target;
+
+  /* --- Трассировка: пишем КАЖДЫЙ вызов контура (225 Гц) ------------------
+     Телеметрия 10 Гц не видит колебаний с периодом 100..300 мс — а именно
+     они и разбираются («волны» под нагрузкой). Кольцо на 256 отсчётов —
+     1.14 с. Запись замирает, пока идёт выгрузка по TD: иначе провернуть
+     кольцо успеет раньше, чем USB отдаст первую сотню строк. */
+  if (!mc_trace_dump_req)
+  {
+    LoopTrace_t *tr = &loop_trace[loop_trace_idx];
+    int32_t iv = (mc_i_meas < 0) ? -mc_i_meas : mc_i_meas;
+    int32_t ir = (mc_i_ref  < 0) ? -mc_i_ref  : mc_i_ref;
+
+    tr->u     = (int16_t)(((uint64_t)mc_duty * line_voltage * 141ULL) / 1000ULL / 100ULL);
+    tr->i     = (int16_t)(iv / (I_CNT_PER_A / 100));    /* 0.01 А */
+    tr->w_est = (int16_t)mc_rpm_est;
+    tr->w_enc = (int16_t)mc_rpm_enc;
+    tr->w_set = (int16_t)mc_rpm_set;
+    tr->iref  = (int16_t)(ir / (I_CNT_PER_A / 100));    /* 0.01 А */
+    tr->duty  = (uint16_t)mc_duty;
+
+    loop_trace_idx = (uint16_t)((loop_trace_idx + 1u) % LOOP_TRACE_N);
+  }
 }
 
 /* ==========================================================================
@@ -1879,6 +1913,34 @@ static void cal_accum(uint32_t u, uint32_t i, int32_t w)
 #define EST_J       0.0002f
 #define EST_C_FRIC  0.000115f
 
+/* --- Окно стабильности автоподстройки -------------------------------------
+   Коррекция kФ разрешена только после того, как эталон отработал окно
+   ровно: 45 вызовов оценщика подряд при 225 Гц — это 200 мс, за которые
+   обороты не сдвинулись больше чем на 10 об/мин за вызов. Одиночный выброс
+   энкодера, разгон или наброс нагрузки обнуляют est_stable_cnt, поэтому
+   подстройка больше не реагирует на переходные процессы.
+   Коэффициент 0.008 при окне 200 мс (5 коррекций в секунду) даёт ту же
+   скорость сходимости, что и 0.004 при 10 Гц, — порядка 25 с. */
+#define EST_TUNE_W_MIN      1500     /* ниже этих оборотов модель не эталонируем */
+#define EST_TUNE_I_MIN      0.45f    /* и ниже этого тока — тоже                  */
+#define EST_TUNE_STABLE_N   45u      /* длина окна стабильности, вызовов           */
+#define EST_TUNE_STABLE_RPM 10       /* шаг эталона за вызов, об/мин               */
+#define EST_TUNE_GAIN       0.008f   /* шаг коррекции est_scale за окно            */
+
+/* --- EMA оценщика --------------------------------------------------------
+   Оценщик вызывается каждый такт контура скорости: ~225 Гц, то есть
+   4.44 мс на вызов. Коэффициент EMA задаётся через постоянную времени
+   alpha = dt / (tau + dt) — так пресеты не разъезжаются при смене SL.
+   Пресеты для сравнения по записям, рабочий — EST_EMA (1/80, tau ~0.36 с):
+   он проверен на стенде и меньше всех шумит в телеметрии.
+   ВНИМАНИЕ: 10 мс — практически без фильтра (2.25 вызова на постоянную),
+   оценка на ШИМ шумит на сотни оборотов; включать только для опытов. */
+#define EST_EMA_DT_S   0.00444f
+#define EST_EMA_35MS   (EST_EMA_DT_S / (0.035f + EST_EMA_DT_S))   /* ~1/8.9 */
+#define EST_EMA_20MS   (EST_EMA_DT_S / (0.020f + EST_EMA_DT_S))   /* ~1/5.5 */
+#define EST_EMA_10MS   (EST_EMA_DT_S / (0.010f + EST_EMA_DT_S))   /* ~1/3.3 */
+#define EST_EMA        0.0125f                                     /* 1/80 — по умолчанию */
+
 /* Токи 0.55..2.40 А; крайние точки — продолжение линейного участка
    (ниже 0.55 kФ ~ 0.0176*I, выше 2.14 — то же с насыщением). */
 static const float est_i_tab[] = { 0.55f, 0.66f, 0.93f, 1.21f, 1.51f, 1.81f, 2.14f, 2.40f };
@@ -1909,9 +1971,10 @@ static float est_kphi(float i)
 static int32_t est_rpm(int32_t u, int32_t i_cnt)
 {
   /* EMA по напряжению и току: на ШИМ оба шумят, сырые значения дают
-     разброс в сотни оборотов. Коэффициент 1/4 — примерно 4 кадра. */
-  est_u_f += ((float)u - est_u_f) * 0.0125f;   /* ~1/80: при 225 Гц постоянная времени около 0.35 с */
-  est_i_f += ((float)i_cnt - est_i_f) * 0.0125f;
+     разброс в сотни оборотов. Коэффициент — EST_EMA (по умолчанию 1/80,
+     постоянная времени ~0.36 с при 225 Гц). */
+  est_u_f += ((float)u - est_u_f) * EST_EMA;
+  est_i_f += ((float)i_cnt - est_i_f) * EST_EMA;
   float i = est_i_f / 834.0f;
   if (i < EST_I_MIN) return 0;
   float e = est_u_f - EST_R_OHM * i;
@@ -1952,32 +2015,40 @@ static int32_t est_rpm(int32_t u, int32_t i_cnt)
 #endif
 
   /* --- подстройка по энкодеру ------------------------------------------
-     Только там, где модель достоверна: обороты выше 1500, ток приличный,
-     скорость установилась (шаг между кадрами меньше 25 об/мин) и ошибка
-     в разумных пределах. Коэффициент 0.004 при 10 Гц даёт время
-     сходимости порядка 25 секунд. */
-  int32_t ref = mc_rpm_enc;   /* эталон — только независимая цепочка от энкодера, иначе модель учится у себя */
-  if (ref > 1500 && i > 0.45f)
+     Эталон — только независимая цепочка от энкодера (mc_rpm_enc), иначе
+     модель в режиме «модель» учится у самой себя.
+     Стабильность считается ОКНОМ, а не одним вызовом: 45 вызовов подряд
+     (200 мс при 225 Гц) с шагом эталона меньше 10 об/мин. Счётчик
+     est_stable_cnt обнуляется на любом выходе из окна — при разгоне,
+     торможении, набросе нагрузки или сбое энкодера, — поэтому коррекция
+     идёт только по установившемуся режиму. */
   {
-    int32_t dw = ref - est_prev;
+    static uint16_t est_stable_cnt = 0;
+    int32_t ref = mc_rpm_enc;
+    int32_t dw  = ref - est_prev;
     if (dw < 0) dw = -dw;
-    if (dw < 25)
+
+    if (ref > EST_TUNE_W_MIN && i > EST_TUNE_I_MIN && dw < EST_TUNE_STABLE_RPM)
     {
-      float err = ((float)w - (float)ref) / (float)ref;
-      if (err > -0.25f && err < 0.25f)
+      if (est_stable_cnt < EST_TUNE_STABLE_N) est_stable_cnt++;
+
+      if (est_stable_cnt >= EST_TUNE_STABLE_N)
       {
-        static uint8_t adiv = 0;
-        if (++adiv >= 25u)   /* подстройка не чаще ~10 раз в секунду */
+        float err = ((float)w - (float)ref) / (float)ref;
+        if (err > -0.25f && err < 0.25f)
         {
-        adiv = 0u;
-        est_scale += err * 0.004f;
-        if (est_scale < 0.90f) est_scale = 0.90f;
-        if (est_scale > 1.10f) est_scale = 1.10f;
+          est_scale += err * EST_TUNE_GAIN;
+          if (est_scale < 0.90f) est_scale = 0.90f;
+          if (est_scale > 1.10f) est_scale = 1.10f;
         }
+        /* Окно отработано — следующая коррекция только после нового окна */
+        est_stable_cnt = 0u;
       }
     }
+    else est_stable_cnt = 0u;
+
+    est_prev = ref;
   }
-  est_prev = ref;
   return w;
 }
 
@@ -2108,6 +2179,55 @@ static void telemetry(void)
       memcpy(b + len, diff, ADC_HALF_SETS * 2u);
       CDC_Transmit_FS(b, (uint16_t)(len + (int)(ADC_HALF_SETS * 2u)));
     }
+  }
+}
+
+/* ==========================================================================
+ *  ВЫГРУЗКА ТРАССИРОВКИ КОНТУРА — ТОЛЬКО В USB CDC
+ *
+ *  Строки "T,..." идут ИСКЛЮЧИТЕЛЬНО в USB. В Wi-Fi мост они не уходят
+ *  никогда: панель ESP разбирает непрерывный поток JSON-кадров, и посторонние
+ *  строки в нём ломают разбор — панель получала битые кадры и сбрасывала
+ *  соединение. Трасса нужна на стенде с кабелем, поэтому её место в CDC.
+ *
+ *  Вызывается из главного цикла (mc_task), по одной строке за вызов: пока
+ *  USB передаёт предыдущую, CDC_Transmit_FS возвращает BUSY, и темп задаёт
+ *  сам USB, а не таймер. Буферы чередуются, чтобы не перезаписать кадр,
+ *  который USB ещё читает.
+ *
+ *  Формат строки (порядок кольца, от старых к новым):
+ *    T,<индекс>,<u В>,<i 0.01А>,<w_est>,<w_enc>,<w_set>,<iref 0.01А>,<duty>;
+ * ========================================================================== */
+#define TRACE_LINE_MAX  64u
+
+static void trace_dump_step(void)
+{
+  static char    tbuf[2][TRACE_LINE_MAX];
+  static uint8_t talt = 0u;
+  static uint16_t tpos = 0u;
+  static uint8_t  trun = 0u;
+
+  if (!mc_trace_dump_req) { trun = 0u; return; }
+
+  if (!trun) { trun = 1u; tpos = 0u; }
+
+  const LoopTrace_t *tr = &loop_trace[(loop_trace_idx + tpos) % LOOP_TRACE_N];
+
+  int len = snprintf(tbuf[talt], TRACE_LINE_MAX, "T,%u,%d,%d,%d,%d,%d,%d,%u;\r\n",
+                     (unsigned)tpos, (int)tr->u, (int)tr->i,
+                     (int)tr->w_est, (int)tr->w_enc, (int)tr->w_set,
+                     (int)tr->iref, (unsigned)tr->duty);
+  if (len <= 0 || len >= (int)TRACE_LINE_MAX) { mc_trace_dump_req = 0; trun = 0; return; }
+
+  if (CDC_Transmit_FS((uint8_t *)tbuf[talt], (uint16_t)len) != USBD_OK)
+    return;                      /* USB занят — повторим эту же строку позже */
+
+  talt ^= 1u;
+
+  if (++tpos >= LOOP_TRACE_N)    /* кольцо отдано целиком */
+  {
+    mc_trace_dump_req = 0;
+    trun = 0;
   }
 }
 
@@ -2310,13 +2430,21 @@ void mc_task(void)
       /* --- Прямая связь по току ----------------------------------------
          Наброс нагрузки виден по току раньше, чем по оборотам. Берём
          отклонение от медленного среднего, чтобы не давать постоянного
-         смещения: в установившемся режиме добавка равна нулю. */
+         смещения: в установившемся режиме добавка равна нулю.
+         Коэффициент 1/3 подобран по записям: при 1/2 добавка перекрывала
+         работу ПИД и контур «подгазовывал». Добавка ограничена ±20 %
+         предела тока: больший выброс тока виден и без выхода за эту вилку,
+         а одному броску тока выкрутить уставку на весь предел не даём.
+         Итоговая уставка в любом случае не выше current_limit. */
       static int32_t i_ff_slow = 0;
       i_ff_slow += (mc_i_meas - i_ff_slow) / 64;
       if (spd_act)
       {
-        int32_t dfi = mc_i_meas - i_ff_slow;
-        want += dfi / 2;
+        int32_t dfi = (mc_i_meas - i_ff_slow) / 3;
+        int32_t dlim = (int32_t)(current_limit / 5u);   /* ±20 % предела */
+        if (dfi >  dlim) dfi =  dlim;
+        if (dfi < -dlim) dfi = -dlim;
+        want += dfi;
         if (want > (int32_t)current_limit) want = (int32_t)current_limit;
         if (want < 0) want = 0;
       }
@@ -2395,6 +2523,11 @@ void mc_task(void)
     telem_last_us = mc_us();
     telemetry();
   }
+
+  /* --- трасса контура: из ГЛАВНОГО цикла, по строке за вызов, только USB.
+     В telemetry() её не ставим: оттуда кадр уходит и в Wi-Fi мост, а строки
+     T в нём ломают разбор на панели ESP. --- */
+  trace_dump_step();
 }
 
 /* ==========================================================================
