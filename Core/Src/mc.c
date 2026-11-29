@@ -1132,6 +1132,22 @@ static int32_t sp_ff       = 0;   /* последняя добавка прям�
    первом же такте и придержало пуск. Сбрасывается в control_reset(). */
 static int32_t i_ff_slow = 0;
 
+/* --- Прямая связь по току: настройки --------------------------------------
+   Добавка считается от отклонения тока от медленного среднего, а не от самого
+   тока: в установившемся режиме отклонение равно нулю.
+   Отклонение СГЛАЖИВАЕТСЯ отдельно (I_FF_DEV_SHIFT): сырое отклонение на ШИМ
+   шумит и дёргает уставку, а сглаженное отстаёт всего на 3-4 вызова контура
+   (~15 мс), что для наброса нагрузки незаметно.
+   Мёртвая зона I_FF_THR_CNT = 0.05 А отсекает мелочь: шум датчика и пульсации
+   тока не должны двигать уставку.
+   I_FF_POS_ONLY = 1 — добавка работает только на наброс нагрузки. На сбросе
+   нагрузки отрицательная добавка вместе с ПИД даёт провал тока, а ПИД и сам
+   справляется: ошибка скорости там отрицательная, и он снижает уставку. */
+#define I_FF_DEV_SHIFT   2                        /* EMA отклонения: 2^2 = 4 вызова */
+#define I_FF_THR_CNT     (I_CNT_PER_A / 20)       /* 0.05 А в отсчётах АЦП         */
+#define I_FF_POS_ONLY    1                        /* 1 — только наброс нагрузки    */
+static int32_t ff_dev = 0;   /* сглаженное отклонение тока, отсчёты АЦП */
+
 /* Мягкое выключение: при i_ref<=0 скважность убирается за ~8 циклов,
    а не обрывается одним шагом — ключ не запирается на пике тока.
    Флаг nc_hot — гистерезис нелинейного CP, чтобы он не мигал на пороге. */
@@ -1543,6 +1559,29 @@ static uint16_t     loop_trace_idx = 0u;   /* слот следующей зап
 static uint16_t     loop_trace_cnt = 0u;   /* сколько записано, 0..LOOP_TRACE_N */
 volatile uint8_t    mc_trace_dump_req = 0u;
 
+/* --- Режим триггера (команда TD1) ----------------------------------------
+   Запись идёт постоянно, пока не сработал триггер по расхождению задания и
+   энкодера. После срабатывания пишется ещё TRACE_POST_N отсчётов, и только
+   потом кольцо замирает и уходит на выгрузку. Так в файл попадает и то, что
+   было ДО события: пост-запись плюс остаток кольца — примерно 0.57 с истории
+   до триггера и 0.57 с после.
+   Снимок по TD0 (просто TD) работает как раньше: выгружается то, что уже
+   лежит в кольце, без ожидания события. */
+#define TRACE_TRIG_RPM  200      /* порог |задание − энкодер|, об/мин */
+#define TRACE_POST_N    128u     /* сколько отсчётов писать после триггера */
+static uint8_t  trace_arm  = 0u;  /* 1 — ждём триггер */
+static uint8_t  trace_trig = 0u;  /* 1 — сработал, идёт пост-запись */
+static uint16_t trace_post = 0u;
+
+/* Взвести трассу на событие (команда TD1). */
+void mc_trace_arm(void)
+{
+  mc_trace_dump_req = 0u;
+  trace_trig = 0u;
+  trace_post = 0u;
+  trace_arm  = 1u;
+}
+
 /* Требование к размеру структуры: 256 x 16 = 4 КБ RAM. Если поле
    добавят или тип поменяют — сборка упадёт здесь, а не на нехватке памяти. */
 typedef char loop_trace_size_check[(sizeof(LoopTrace_t) == 16u) ? 1 : -1];
@@ -1861,6 +1900,30 @@ static void speed_and_limits(uint32_t dt_us)
 
     loop_trace_idx = (uint16_t)((loop_trace_idx + 1u) % LOOP_TRACE_N);
     if (loop_trace_cnt < LOOP_TRACE_N) loop_trace_cnt++;
+
+    /* --- Триггер события (TD1) -------------------------------------------
+       Пока событие не случилось, кольцо просто крутится. Сработал порог —
+       пишем ещё TRACE_POST_N отсчётов, затем замораживаем и запускаем
+       выгрузку: в файле окажется и предыстория, и реакция на событие. */
+    if (trace_arm && !trace_trig)
+    {
+      int32_t de = mc_rpm_set - mc_rpm_enc;
+      if (de < 0) de = -de;
+      if (de > TRACE_TRIG_RPM)
+      {
+        trace_trig = 1u;
+        trace_post = TRACE_POST_N;
+      }
+    }
+    else if (trace_trig)
+    {
+      if (trace_post > 0u && --trace_post == 0u)
+      {
+        trace_trig = 0u;
+        trace_arm  = 0u;
+        mc_trace_dump_req = 1u;   /* запись встанет, начнётся выгрузка */
+      }
+    }
   }
 }
 
@@ -2216,6 +2279,16 @@ static void telemetry(void)
        вместо ~292 В. Правильный делитель — 1000. */
     uint32_t motor_v = (uint32_t)(((uint64_t)mc_duty * line_voltage * 141ULL) / 1000ULL / 100ULL);
 
+    /* Стек: проход по килобайту в каждом кадре не нужен — пересчитываем
+       не чаще раза в секунду, между кадрами отдаём запомненное. */
+    static uint32_t stk_cache = 0u, stk_last_us = 0u;
+    if ((mc_us() - stk_last_us) >= 1000000u)
+    {
+      stk_last_us = mc_us();
+      stk_cache  = mc_stack_used();
+    }
+    uint32_t stack_now = stk_cache;
+
     int32_t west;
     {
       int32_t iv = (mc_i_meas < 0) ? -mc_i_meas : mc_i_meas;
@@ -2245,7 +2318,7 @@ static void telemetry(void)
       "\"nc\":%u,\"nt\":%lu,\"nm\":%lu,"
       "\"tg\":%ld,\"rmp\":%ld,\"rs\":%u,\"rn\":%u,\"ht\":%u,"
       "\"uav\":%lu,\"iav\":%lu,\"wav\":%lu,\"west\":%ld,\"ksc\":%lu,\"sp\":%u,\"sps\":%u,\"st\":%u,"
-      "\"swant\":%ld,\"sint\":%ld,\"wp\":%ld,\"ff\":%ld,"
+      "\"swant\":%ld,\"sint\":%ld,\"wp\":%ld,\"ff\":%ld,\"sstk\":%lu,"
       "\"kl\":\"%s;%s\"}\r\n",
       (long)mc_i_meas, (unsigned long)mc_rms, (unsigned long)mc_pot_raw, (unsigned long)tq_pot_raw,
       (long)mc_rpm_meas, (long)mc_rpm_set,
@@ -2283,7 +2356,7 @@ static void telemetry(void)
       (unsigned long)cal_u, (unsigned long)cal_i, (unsigned long)cal_w, (long)west,
       (unsigned long)(est_scale * 1000.0f), (unsigned)spd_act, (unsigned)spd_src, (unsigned)cal_st,
       (long)sp_want, (long)sp_integral_fx,
-      (long)sp_want_pid, (long)sp_ff,
+      (long)sp_want_pid, (long)sp_ff, (unsigned long)stack_now,
       kl1, kl2);
 
     if (len > 0 && len < (int)sizeof(sbuf[0]))
@@ -2670,10 +2743,23 @@ void mc_task(void)
            Фильтр среднего обновляется здесь же: 64 вызова по 4.44 мс —
            это ~284 мс, а не 17.8 мс, как было на частоте блоков АЦП. */
         i_ff_slow += (mc_i_meas - i_ff_slow) / 64;
+
+        /* Отклонение сглаживаем ОТДЕЛЬНО от среднего: сырое отклонение на ШИМ
+           шумит и дёргало бы уставку. Затем мёртвая зона и коэффициент 1/3. */
+        {
+          int32_t d = mc_i_meas - i_ff_slow;
+          ff_dev += (d - ff_dev) >> I_FF_DEV_SHIFT;
+        }
         if (spd_act)
         {
-          int32_t dfi = (mc_i_meas - i_ff_slow) / 3;
+          int32_t dfi = ff_dev;
           int32_t dlim = (int32_t)(current_limit / 5u);   /* ±20 % предела */
+
+          if (dfi < I_FF_THR_CNT && dfi > -I_FF_THR_CNT) dfi = 0;  /* мелочь не двигает уставку */
+          else dfi /= 3;
+#if I_FF_POS_ONLY
+          if (dfi < 0) dfi = 0;   /* только наброс нагрузки, на сбросе работает ПИД */
+#endif
           if (dfi >  dlim) dfi =  dlim;
           if (dfi < -dlim) dfi = -dlim;
           sp_ff = dfi;      /* для телеметрии: вклад прямой связи отдельно от ПИД */
@@ -2766,8 +2852,52 @@ void mc_task(void)
 /* ==========================================================================
  *  ИНИЦИАЛИЗАЦИЯ
  * ========================================================================== */
+/* --- Контроль стека -------------------------------------------------------
+   Стек растёт вниз от _estack (вершина RAM из linker script). Заполняем
+   сигнатурой свободную часть — от нижней границы зарезервированной области
+   до текущего SP — и потом считаем, сколько байт сигнатуры уцелело. Разница
+   даёт фактический максимум использования: запас видно без отладчика.
+   Заливка делается в mc_init(), то есть рано: тяжёлый путь (телеметрия со
+   snprintf, USB, обработчики) идёт позже, его сигнатура и зацепит.
+   MC_STACK_BYTES должно совпадать с _Min_Stack_Size в linker script (0x400).
+   Область heap не трогаем: она лежит НИЖЕ стека и в заливку не попадает. */
+extern uint32_t _estack;          /* из STM32F103C8TX_FLASH.ld, вершина RAM */
+
+#define MC_STACK_BYTES   1024u    /* = _Min_Stack_Size в linker script */
+#define MC_STACK_SIGN    0xA5A5A5A5u
+#define MC_STACK_GUARD   32u      /* не заливать под самым SP */
+
+static uint32_t stk_lo = 0u;      /* нижняя граница области стека */
+static uint8_t  stk_ok = 0u;
+
+static void stack_mark(void)
+{
+  uint32_t sp  = (uint32_t)__get_MSP();
+  uint32_t lo  = (uint32_t)&_estack - MC_STACK_BYTES;
+  uint32_t end = (sp > MC_STACK_GUARD) ? (sp - MC_STACK_GUARD) : sp;
+
+  stk_lo = lo;
+  stk_ok = 0u;
+  if (end <= lo) return;          /* некуда заливать — молча выходим */
+
+  for (uint32_t *p = (uint32_t *)lo; p < (uint32_t *)end; p++) *p = MC_STACK_SIGN;
+  stk_ok = 1u;
+}
+
+/* Сколько байт стека реально использовано на момент вызова. */
+uint32_t mc_stack_used(void)
+{
+  if (!stk_ok) return 0u;
+
+  const uint32_t *p = (const uint32_t *)stk_lo;
+  const uint32_t *e = (const uint32_t *)&_estack;
+  while (p < e && *p == MC_STACK_SIGN) p++;
+  return (uint32_t)((uint32_t)&_estack - (uint32_t)p);
+}
+
 void mc_init(void)
 {
+  stack_mark();     /* первым делом: дальше стек только растёт */
   cfg_load();
 
   /* TIM2 — счётчик 1 МГц с прерыванием переполнения (расширение до 32 бит) */
