@@ -1454,9 +1454,9 @@ static uint16_t     loop_trace_idx = 0u;   /* слот следующей зап
 static uint16_t     loop_trace_cnt = 0u;   /* сколько записано, 0..LOOP_TRACE_N */
 volatile uint8_t    mc_trace_dump_req = 0u;
 
-/* Требование к размеру структуры: 256 x 14 = 3.5 КБ RAM. Если поле
+/* Требование к размеру структуры: 256 x 16 = 4 КБ RAM. Если поле
    добавят или тип поменяют — сборка упадёт здесь, а не на нехватке памяти. */
-typedef char loop_trace_size_check[(sizeof(LoopTrace_t) == 14u) ? 1 : -1];
+typedef char loop_trace_size_check[(sizeof(LoopTrace_t) == 16u) ? 1 : -1];
 
 static void speed_and_limits(uint32_t dt_us)
 {
@@ -1502,17 +1502,24 @@ static void speed_and_limits(uint32_t dt_us)
   /* На низких оборотах данные и так редкие — дополнительное сглаживание
      только добавляет запаздывание. Ниже 500 об/мин фильтруем слабее. */
   uint32_t fsh = rpm_filt_shift >= 1u ? rpm_filt_shift : 1u;
-  /* Модельный контур: оценка приходит 10 раз в секунду и сама шумит на
-     сотню оборотов. С энкодерными коэффициентами ПИД это давало
-     автоколебания (запись 28.11: ±300 об/мин, ток ±0,35 А). Фильтруем
-     сильнее — теряем в быстроте, зато убираем раскачку. */
+  /* Цепочка энкодера живёт своим сдвигом: она эталон для автоподстройки
+     kФ и источник для защит, и «модельное» досглаживание ей не нужно.
+     Раньше fsh += 2 применялся к обеим цепочкам, и в бездатчиковом режиме
+     mc_rpm_enc получал лишние ~70 мс запаздывания: окно стабильности от
+     этого проходило легче, а est_scale сходился к запаздывающему эталону. */
+  uint32_t fsh_enc = fsh;
+  /* Модельный контур: оценка сама шумит на сотню оборотов. С энкодерными
+     коэффициентами ПИД это давало автоколебания (запись 28.11: ±300 об/мин,
+     ток ±0,35 А). Фильтруем сильнее — теряем в быстроте, зато убираем
+     раскачку. Только для контурного измерения, не для эталона. */
   if (src) fsh += 2u;
   if (rpm < 500 && fsh > 1u) fsh = 1u;
+  if (rpm_enc < 500 && fsh_enc > 1u) fsh_enc = 1u;
   rpm_filt_fx = lp_fx(rpm_filt_fx, rpm, (int32_t)fsh);
   mc_rpm_meas = FROM_FX(rpm_filt_fx);
-  /* Независимая цепочка от энкодера: защиты пользуются ею, даже когда
-     контур считает по модели. */
-  rpm_enc_fx = lp_fx(rpm_enc_fx, rpm_enc, (int32_t)fsh);
+  /* Независимая цепочка от энкодера: защиты и автоподстройка пользуются ею,
+     даже когда контур считает по модели. */
+  rpm_enc_fx = lp_fx(rpm_enc_fx, rpm_enc, (int32_t)fsh_enc);
   mc_rpm_enc = FROM_FX(rpm_enc_fx);
   if (mc_rpm_enc < 0) mc_rpm_enc = 0;
 
@@ -1736,6 +1743,7 @@ static void speed_and_limits(uint32_t dt_us)
     tr->i     = (int16_t)(iv / (I_CNT_PER_A / 100));    /* 0.01 А */
     tr->w_est = (int16_t)mc_rpm_est;
     tr->w_enc = (int16_t)mc_rpm_enc;
+    tr->w_meas = (int16_t)mc_rpm_meas;                  /* то, что видит ПИД */
     tr->w_set = (int16_t)mc_rpm_set;
     tr->iref  = (int16_t)(ir / (I_CNT_PER_A / 100));    /* 0.01 А */
     tr->duty  = (uint16_t)mc_duty;
@@ -2257,10 +2265,10 @@ static void trace_dump_step(void)
 
   const LoopTrace_t *tr = &loop_trace[(tstart + tpos) % LOOP_TRACE_N];
 
-  int len = snprintf(tbuf[talt], TRACE_LINE_MAX, "T,%u,%d,%d,%d,%d,%d,%d,%u;\r\n",
+  int len = snprintf(tbuf[talt], TRACE_LINE_MAX, "T,%u,%d,%d,%d,%d,%d,%d,%d,%u;\r\n",
                      (unsigned)tpos, (int)tr->u, (int)tr->i,
-                     (int)tr->w_est, (int)tr->w_enc, (int)tr->w_set,
-                     (int)tr->iref, (unsigned)tr->duty);
+                     (int)tr->w_est, (int)tr->w_enc, (int)tr->w_meas,
+                     (int)tr->w_set, (int)tr->iref, (unsigned)tr->duty);
   if (len <= 0 || len >= (int)TRACE_LINE_MAX) { mc_trace_dump_req = 0; trun = 0; return; }
 
   if (CDC_Transmit_FS((uint8_t *)tbuf[talt], (uint16_t)len) != USBD_OK)
