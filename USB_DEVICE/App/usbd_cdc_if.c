@@ -261,9 +261,10 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
 static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
 {
   /* USER CODE BEGIN 6 */
-  /* Прерывание должно быть коротким: разбираем команду и сразу
-     возвращаем приёмник в работу. Никаких стираний Flash здесь. */
-  if (*Len > 0) mc_cmd_parse(Buf, *Len);
+  /* Прерывание должно быть коротким: только копируем команду. Разбор —
+     в главном цикле (mc_usb_cmd_poll): mc_cmd_parse() меняет общее
+     состояние, и его же зовёт Wi-Fi-задача — из ISR это была гонка. */
+  if (*Len > 0) mc_usb_cmd_put(Buf, *Len);
 
   USBD_CDC_SetRxBuffer(&hUsbDeviceFS, &Buf[0]);
   USBD_CDC_ReceivePacket(&hUsbDeviceFS);

@@ -634,9 +634,15 @@ static uint32_t cfg_legacy_size(const Cfg_t *c)
   return 0;
 }
 
+/* 1 = страница конфига реально существует. CFG_FLASH_ADDR — последняя
+   страница 128-КБ области; на настоящем F103C8 (64 КБ) её нет, и любое
+   обращение к ней — HardFault. Размер flash читается из системного
+   регистра 0x1FFFF7E0 (в килобайтах). */
+static uint8_t flash_ok = 0u;
+
 void mc_cfg_save(void)
 {
-  if (mc_inverter_on) return;               /* только на остановленном */
+  if (mc_inverter_on || !flash_ok) return;   /* только на остановленном */
 
   Cfg_t cfg = {0};
   cfg.magic = CFG_MAGIC;
@@ -804,7 +810,7 @@ static void cfg_load(void)
    Вызывается из главного цикла (не из прерывания USB) по флагу. */
 void mc_cfg_reset(void)
 {
-  if (mc_inverter_on) return;
+  if (mc_inverter_on || !flash_ok) return;
 
   FLASH_EraseInitTypeDef f = {0};
   uint32_t err = 0;
@@ -2472,7 +2478,7 @@ static int32_t est_rpm(int32_t u, int32_t i_cnt)
   if (alpha > 0.5f)   alpha = 0.5f;          /* предохранитель: без фильтра нельзя */
   est_u_f += ((float)u - est_u_f) * alpha;
   est_i_f += ((float)i_cnt - est_i_f) * alpha;
-  float i = est_i_f / 834.0f;
+  float i = est_i_f / (float)I_CNT_PER_A;
   if (i < EST_I_MIN) return 0;
   float e = est_u_f - EST_R_OHM * i;
   if (e <= 0.0f) return 0;
@@ -2569,6 +2575,12 @@ static int32_t est_rpm(int32_t u, int32_t i_cnt)
   return w;
 }
 
+/* Счётчики канала телеметрии: сформировано кадров, ушло по USB, потеряно
+   из-за занятого USB (CDC BUSY). В журнале это поля tfr/uok/ubs. */
+static uint32_t telem_frames = 0u;
+static uint32_t usb_tx_ok     = 0u;
+static uint32_t usb_busy      = 0u;
+
 static void telemetry(void)
 {
   mc_rms = (uint32_t)sqrtf((float)mc_rms_sq);
@@ -2614,7 +2626,7 @@ static void telemetry(void)
       "\"trate\":%lu,\"timax\":%lu,\"tfloor\":%lu,\"thold\":%lu,"
       "\"iref\":%ld,\"duty\":%lu,\"trip\":%u,\"kp\":%ld,\"ki\":%ld,\"kd\":%ld,"
       "\"kpu\":%ld,\"kiu\":%ld,\"kdu\":%ld,\"kpm\":%ld,\"kdm\":%ld,"
-      "\"cikp\":%ld,\"ciki\":%ld,\"ovr\":%lu,\"esp\":%lu,\"eduty\":%lu,"
+      "\"cikp\":%ld,\"ciki\":%ld,\"ovr\":%lu,\"tfr\":%lu,\"uok\":%lu,\"ubs\":%lu,\"esp\":%lu,\"eduty\":%lu,"
       "\"eg\":%lu,\"eok\":%lu,"
       "\"bst\":%u,\"bt\":%lu,"
       "\"wtx\":%lu,\"wdr\":%lu,\"wrx\":%lu,\"won\":%u,"
@@ -2647,6 +2659,7 @@ static void telemetry(void)
       (long)kp_user, (long)ki_user, (long)kd_user,
       (long)kp_mul, (long)kd_mul,
       (long)ci_kp, (long)ci_ki, (unsigned long)adc_overrun,
+      (unsigned long)telem_frames, (unsigned long)usb_tx_ok, (unsigned long)usb_busy,
       (unsigned long)enc_spread_pct(), (unsigned long)mc_get_enc_duty(),
       (unsigned long)mc_get_enc_glitch(), (unsigned long)mc_get_enc_good(),
       (unsigned)(boost_us > 0 && boost_us < boost_time_ms * 1000u),
@@ -2669,9 +2682,18 @@ static void telemetry(void)
          если USB занят), но cur уже зафиксирован. */
       uint8_t cur = jsel;
 
-      /* Двойной буфер: CDC не перезапишет кадр, пока USB передаёт прошлый */
+      /* Двойной буфер: CDC не перезапишет кадр, пока USB передаёт прошлый.
+         BUSY = кадр потерян; счётчики показывают, сколько именно. */
+      telem_frames++;
       if (CDC_Transmit_FS((uint8_t *)sbuf[cur], (uint16_t)len) == USBD_OK)
+      {
+        usb_tx_ok++;
         jsel ^= 1u;
+      }
+      else
+      {
+        usb_busy++;
+      }
 
       /* Тот же кадр — в Wi-Fi модуль, но реже: WIFI_PERIOD_US вместо 40 мс.
          Берём ИМЕННО cur, а не sbuf[jsel^1]: jsel переключается только
@@ -3232,10 +3254,45 @@ uint32_t mc_stack_used(void)
   return (uint32_t)((uint32_t)&_estack - (uint32_t)p);
 }
 
+/* --- Команды USB: ISR только копирует строку -----------------------------
+   mc_cmd_parse() меняет общее состояние (зоны, уставки, журнал), поэтому
+   разбирать команды прямо в USB-прерывании нельзя: Wi-Fi-задача зовёт ту же
+   функцию из главного цикла. ISR копирует пакет, разбор — mc_usb_cmd_poll()
+   в главном цикле, по одному в такт. */
+static uint8_t  usb_cmd_buf[64];
+static volatile uint16_t usb_cmd_len = 0u;
+static volatile uint8_t  usb_cmd_pending = 0u;
+
+void mc_usb_cmd_put(const uint8_t *buf, uint32_t len)
+{
+  if (usb_cmd_pending) return;          /* прошлый ещё не разобран */
+  if (len > sizeof(usb_cmd_buf)) len = sizeof(usb_cmd_buf);
+  memcpy(usb_cmd_buf, buf, len);
+  usb_cmd_len = (uint16_t)len;
+  usb_cmd_pending = 1u;
+}
+
+void mc_usb_cmd_poll(void)
+{
+  uint8_t tmp[64];
+  uint16_t n;
+
+  if (!usb_cmd_pending) return;
+  n = usb_cmd_len;
+  if (n > sizeof(tmp)) n = sizeof(tmp);
+  memcpy(tmp, usb_cmd_buf, n);
+  usb_cmd_pending = 0u;
+  mc_cmd_parse(tmp, n);
+}
+
 void mc_init(void)
 {
   stack_mark();     /* первым делом: дальше стек только растёт */
-  cfg_load();
+  /* Конфиг лежит в последней странице 128-КБ области. На настоящем
+     F103C8 (64 КБ) такой страницы нет — обращения к ней дают HardFault.
+     Размер flash — системный регистр 0x1FFFF7E0 (КБ). */
+  flash_ok = (*(volatile uint16_t *)0x1FFFF7E0u >= 128u) ? 1u : 0u;
+  if (flash_ok) cfg_load();
 
   /* TIM2 — счётчик 1 МГц с прерыванием переполнения (расширение до 32 бит) */
   __HAL_RCC_TIM2_CLK_ENABLE();
