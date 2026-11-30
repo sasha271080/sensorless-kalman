@@ -1495,17 +1495,18 @@ static void mc_sl_start_step(void)
 
   if (mc_trip != TRIP_NONE)
   {
-    mc_sl_state = MC_SL_FAULT;
+    /* Авария. Если пуск уже шёл — фиксируем отказ: дальше только новый старт
+       через control_reset(1), иначе после RS обычный ПИД молча подхватил бы
+       привод. Если привод работал в RUN, просто выходим из автомата —
+       дальше штатная логика защиты и авторестарта. */
+    mc_sl_state = mc_sl_start_active() ? MC_SL_FAULT : MC_SL_IDLE;
     mc_sl_i_cmd = 0;
     return;
   }
 
-  if (mc_sl_state == MC_SL_IDLE)
-  {
-    mc_sl_state = MC_SL_PRECHARGE;
-    mc_sl_state_ms = now;
-    mc_sl_i_cmd = 0;
-  }
+  /* Из IDLE пуск НЕ начинается сам: автомат взводится только командой старта
+     (control_reset(1)). Иначе после аварии или ручного сброса привод молча
+     пошёл бы в разгон заново. */
 
   /* --- Достоверность оценки модели: ток достаточен, противо-ЭДС заметна,
      обороты выше порога, скачок оценки правдоподобен. --- */
@@ -1595,6 +1596,18 @@ static void mc_sl_start_step(void)
           sp_integral_fx = clamp(sp_integral_fx, -2000000, 2000000);
         }
         else sp_integral_fx = 0;
+
+        /* Согласуем задание скорости с фактической: рампa стартует со 100 об/мин
+           и к моменту передачи может быть далеко позади, а ПИД, увидев
+           «задание 150 при фактических 900», сразу сбросит ток.
+           Выше операторского задания не поднимаем: если вал разогнался больше,
+           пусть ПИД штатно притормозит. */
+        {
+          int32_t ms = mc_rpm_meas;
+          if (ms > rpm_target) ms = rpm_target;
+          if (rpm_ramp < ms) rpm_ramp = ms;
+          if (mc_rpm_set < rpm_ramp) mc_rpm_set = rpm_ramp;
+        }
 
         sp_want     = i_ref_slew;
         sp_want_pid = i_ref_slew;
@@ -1844,6 +1857,11 @@ typedef char loop_trace_size_check[(sizeof(LoopTrace_t) == 16u) ? 1 : -1];
 
 static void speed_and_limits(uint32_t dt_us)
 {
+#if (MC_SL_START_ENABLE && MC_SL_FORCE_MODEL)
+  /* Экспериментальный режим без энкодера: источник скорости всегда модель,
+     команды SP игнорируются. При MC_SL_FORCE_MODEL 0 режим задаётся как раньше. */
+  spd_src = 1u;
+#endif
   int32_t rpm_enc = enc_read_rpm(dt_us);
   /* Оценка оборотов по модели: считается здесь, в контуре, а не в телеметрии.
      Раз в 8 тактов — сотни герц вместо десяти. Запаздывание падает на порядок,
@@ -3080,8 +3098,11 @@ void mc_task(void)
     }
 
 #if MC_SL_START_ENABLE
-    /* PRECHARGE: мост закрыт, ток ноль, ждём начала разгона. */
-    if (mc_sl_state == MC_SL_PRECHARGE)
+    /* PRECHARGE: мост закрыт, ток ноль, ждём начала разгона.
+       FAULT: пуск не удался — тоже держим выход в нуле, пока не будет нового
+       старта через control_reset(1). Иначе после RS обычный ПИД незаметно
+       подхватил бы привод другим алгоритмом управления. */
+    if (mc_sl_state == MC_SL_PRECHARGE || mc_sl_state == MC_SL_FAULT)
     {
       mc_i_ref = 0;
       mc_duty = 0;
