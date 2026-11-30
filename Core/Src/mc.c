@@ -3029,6 +3029,11 @@ void mc_task(void)
          такте остались только slew и контур тока. */
       if (slow_tick)
       {
+        /* ВНИМАНИЕ: здесь dt_us — БЫСТРЫЙ шаг (BLOCK_DT_US = 277 мкс), потому
+           что это mc_task, а не speed_and_limits. Умножение на div даёт
+           реальный интервал между вызовами контура (4432 мкс при SL=16).
+           Второй раз не масштабировать: внутри speed_loop() шаг идёт в
+           интегратор как есть, isc при SP_INT_EQ_DIV=0 равен 1. */
         sp_want_pid = speed_loop(mc_rpm_set, mc_rpm_meas, i_max,
                                  dt_us * (speed_loop_div ? speed_loop_div : 4u));
         sp_want = sp_want_pid;
