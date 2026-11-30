@@ -1263,7 +1263,10 @@ static uint16_t rst_cnt = 0;
 #define MC_SL_VALID_N            32u     /* подтверждений подряд для передачи */
 #define MC_SL_LOST_N             20u     /* потерь подряд для возврата в SEARCH */
 
-#define MC_SL_N_MIN              800     /* ниже этой оценки управление не отдаём */
+#define MC_SL_N_MIN              500     /* ниже этой оценки управление не отдаём
+                                            (и задание ниже — тоже: рампа не поднимет
+                                            уставку выше операторской, и ПИД сразу
+                                            начнёт тормозить) */
 #define MC_SL_I_VALID            ((3 * I_CNT_PER_A) / 4)    /* 0.75 А — минимум для достоверности */
 #define MC_SL_I_RAMP             ((9 * I_CNT_PER_A) / 10)   /* 0.90 А — ток разгона   */
 #define MC_SL_I_SEARCH           ((11 * I_CNT_PER_A) / 10)  /* 1.10 А — ток поиска    */
@@ -1495,11 +1498,13 @@ static void mc_sl_start_step(void)
 
   if (mc_trip != TRIP_NONE)
   {
-    /* Авария. Если пуск уже шёл — фиксируем отказ: дальше только новый старт
-       через control_reset(1), иначе после RS обычный ПИД молча подхватил бы
-       привод. Если привод работал в RUN, просто выходим из автомата —
+    /* Авария. FAULT — защёлка автомата: она НЕ сбрасывается на следующих
+       тактах с активной защёлкой, иначе после RS обычный ПИД молча подхватил
+       бы привод. Выход из FAULT — только новый старт (control_reset(1)).
+       Если авария случилась в RUN (привод уже работал), остаёмся в IDLE:
        дальше штатная логика защиты и авторестарта. */
-    mc_sl_state = mc_sl_start_active() ? MC_SL_FAULT : MC_SL_IDLE;
+    if (mc_sl_state != MC_SL_FAULT)
+      mc_sl_state = mc_sl_start_active() ? MC_SL_FAULT : MC_SL_IDLE;
     mc_sl_i_cmd = 0;
     return;
   }
@@ -1574,39 +1579,40 @@ static void mc_sl_start_step(void)
         if (mc_sl_i_cmd > MC_SL_I_SEARCH) mc_sl_i_cmd = MC_SL_I_SEARCH;
       }
 
-      if (mc_sl_valid_cnt >= MC_SL_VALID_N)
+      if (mc_sl_valid_cnt >= MC_SL_VALID_N && rpm_target >= MC_SL_N_MIN)
       {
-        /* Передача управления без ступеньки: историю D инициализируем текущей
-           ошибкой, уставку продолжаем с фактического i_ref_slew, а интегратор
-           подбираем так, чтобы первый выход ПИД сразу был равен этой уставке. */
-        int32_t err = speed_err_dz(mc_rpm_set, mc_rpm_meas);
-        err = clamp(err, -SPEED_ERR_CLAMP, SPEED_ERR_CLAMP);
-
-        sp_err_filt_fx = TO_FX(err);
-        sp_err_prev_fx = TO_FX(err);
-        sp_ff = 0;
-        i_ff_slow = mc_i_meas;
-
-        if (ki_act > 0)
-        {
-          int32_t p = (int32_t)(((int64_t)err * kp_act * I_CNT_PER_A) / 1000000LL);
-          int32_t need = i_ref_slew - p;
-          sp_integral_fx = (int32_t)(((int64_t)need * 100000000LL) /
-                                     ((int64_t)ki_act * I_CNT_PER_A));
-          sp_integral_fx = clamp(sp_integral_fx, -2000000, 2000000);
-        }
-        else sp_integral_fx = 0;
-
-        /* Согласуем задание скорости с фактической: рампa стартует со 100 об/мин
-           и к моменту передачи может быть далеко позади, а ПИД, увидев
-           «задание 150 при фактических 900», сразу сбросит ток.
-           Выше операторского задания не поднимаем: если вал разогнался больше,
-           пусть ПИД штатно притормозит. */
+        /* 1. СНАЧАЛА согласуем задание скорости с фактической: рампа стартует
+              со 100 об/мин и к моменту передачи может быть далеко позади.
+              Выше операторского задания не поднимаем — если вал разогнался
+              больше, пусть ПИД штатно притормозит. */
         {
           int32_t ms = mc_rpm_meas;
           if (ms > rpm_target) ms = rpm_target;
           if (rpm_ramp < ms) rpm_ramp = ms;
           if (mc_rpm_set < rpm_ramp) mc_rpm_set = rpm_ramp;
+        }
+
+        /* 2. Только теперь считаем ошибку по ИТОГОВОМУ заданию: интегратор
+              должен компенсировать P именно той ошибки, которую увидит первый
+              вызов speed_loop(). Иначе будет рывок тока и D-импульс. */
+        {
+          int32_t err = speed_err_dz(mc_rpm_set, mc_rpm_meas);
+          err = clamp(err, -SPEED_ERR_CLAMP, SPEED_ERR_CLAMP);
+
+          sp_err_filt_fx = TO_FX(err);
+          sp_err_prev_fx = TO_FX(err);
+          sp_ff = 0;
+          i_ff_slow = mc_i_meas;
+
+          if (ki_act > 0)
+          {
+            int32_t p = (int32_t)(((int64_t)err * kp_act * I_CNT_PER_A) / 1000000LL);
+            int32_t need = i_ref_slew - p;
+            sp_integral_fx = (int32_t)(((int64_t)need * 100000000LL) /
+                                       ((int64_t)ki_act * I_CNT_PER_A));
+            sp_integral_fx = clamp(sp_integral_fx, -2000000, 2000000);
+          }
+          else sp_integral_fx = 0;
         }
 
         sp_want     = i_ref_slew;
