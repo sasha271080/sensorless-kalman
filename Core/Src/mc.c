@@ -1227,9 +1227,113 @@ static void pwm_apply(uint32_t promille)
 static uint8_t rst_src = 0;     /* 1=пуск 2=стоп 3=off в цикле 4=init */
 static uint16_t rst_cnt = 0;
 
+/* ==========================================================================
+ *  БЕЗДАТЧИКОВЫЙ ПУСК (экспериментально, по умолчанию ВЫКЛЮЧЕНО)
+ *
+ *  Зачем: без энкодера модель слепа на стоянке (противо-ЭДС нет) и на выбеге
+ *  (мост закрыт). Поэтому пуск делается в разомкнутом контуре по току, а
+ *  управление по модели передаётся только после того, как оценка несколько
+ *  тактов подряд выглядит достоверной.
+ *
+ *  Стадии:
+ *    PRECHARGE — мост закрыт, пауза, ток ноль;
+ *    RAMP      — ток плавно поднимается до пускового значения;
+ *    SEARCH    — ток держится, ждём противо-ЭДС и штатных оборотов;
+ *    RUN       — управление у ПИД, оценка считается достоверной;
+ *    FAULT     — не получилось: снять ШИМ и выставить защёлку.
+ *
+ *  Пока идёт пуск, ПИД скорости не управляет моментом: уставку тока задаёт
+ *  автомат (mc_sl_i_cmd), а slew и контур тока остаются штатными.
+ *
+ *  ВКЛЮЧАТЬ ТОЛЬКО НА СТЕНДЕ: MC_SL_START_ENABLE 1. По умолчанию 0, поведение
+ *  прошивки не меняется вообще.
+ * ========================================================================== */
+#define MC_SL_START_ENABLE       0u
+/* 1 — принудительно работать от модели (spd_src = 1) при включённом автомате.
+   По умолчанию 0: режим задаётся командой SP, как раньше. */
+#define MC_SL_FORCE_MODEL        0u
+
+/* Сопротивление обмотки, Ом. Одно на весь проект: им пользуются и оценщик
+   скорости (est_rpm), и автомат пуска. */
+#define EST_R_OHM   6.0f
+
+#define MC_SL_PRECHARGE_MS       100u
+#define MC_SL_RAMP_TIMEOUT_MS    2500u
+#define MC_SL_SEARCH_TIMEOUT_MS  4000u
+#define MC_SL_VALID_N            32u     /* подтверждений подряд для передачи */
+#define MC_SL_LOST_N             20u     /* потерь подряд для возврата в SEARCH */
+
+#define MC_SL_N_MIN              800     /* ниже этой оценки управление не отдаём */
+#define MC_SL_I_VALID            ((3 * I_CNT_PER_A) / 4)    /* 0.75 А — минимум для достоверности */
+#define MC_SL_I_RAMP             ((9 * I_CNT_PER_A) / 10)   /* 0.90 А — ток разгона   */
+#define MC_SL_I_SEARCH           ((11 * I_CNT_PER_A) / 10)  /* 1.10 А — ток поиска    */
+#define MC_SL_I_MAX              ((12 * I_CNT_PER_A) / 10)  /* 1.20 А — потолок пуска */
+#define MC_SL_I_STEP             20      /* приращение уставки за такт контура, отсчёты */
+#define MC_SL_E_MIN_V            5       /* минимальная противо-ЭДС для достоверности, В */
+#define MC_SL_DRPM_MAX           300     /* предел скачка оценки за такт, об/мин */
+
+typedef enum
+{
+  MC_SL_IDLE = 0,
+  MC_SL_PRECHARGE,
+  MC_SL_RAMP,
+  MC_SL_SEARCH,
+  MC_SL_RUN,
+  MC_SL_FAULT
+} mc_sl_state_t;
+
+static mc_sl_state_t mc_sl_state = MC_SL_IDLE;
+static int32_t  mc_sl_i_cmd = 0;      /* уставка тока на время пуска, отсчёты */
+static uint32_t mc_sl_state_ms = 0;
+static uint16_t mc_sl_valid_cnt = 0;
+static uint16_t mc_sl_lost_cnt = 0;
+static int32_t  mc_sl_prev_rpm = 0;
+
+/* Идёт пуск (управление моментом у автомата, а не у ПИД). */
+static uint8_t mc_sl_start_active(void)
+{
+#if MC_SL_START_ENABLE
+  return (mc_sl_state == MC_SL_PRECHARGE ||
+          mc_sl_state == MC_SL_RAMP ||
+          mc_sl_state == MC_SL_SEARCH) ? 1u : 0u;
+#else
+  return 0u;
+#endif
+}
+
+/* Сброс автомата. start_request = 1 — начинать пуск (вызывается из
+   control_reset при старте), 0 — просто вернуть в покой. */
+static void mc_sl_reset(uint8_t start_request)
+{
+  mc_sl_i_cmd    = 0;
+  mc_sl_valid_cnt = 0u;
+  mc_sl_lost_cnt  = 0u;
+  mc_sl_prev_rpm  = 0;
+
+#if MC_SL_START_ENABLE
+  if (start_request)
+  {
+    mc_sl_state = MC_SL_PRECHARGE;
+    mc_sl_state_ms = HAL_GetTick();
+  }
+  else
+  {
+    mc_sl_state = MC_SL_IDLE;
+    mc_sl_state_ms = 0u;
+  }
+#else
+  (void)start_request;
+  mc_sl_state = MC_SL_IDLE;
+  mc_sl_state_ms = 0u;
+#endif
+}
+
 static void control_reset(uint8_t src)
 {
   rst_src = src;  rst_cnt++;
+  /* Автомат бездатчикового пуска: при старте (src==1) взводим его, иначе
+     возвращаем в покой. Выключенный MC_SL_START_ENABLE просто держит IDLE. */
+  mc_sl_reset((src == 1u) ? 1u : 0u);
   sp_integral_fx = 0;
   sp_err_prev_fx = 0;
   sp_err_filt_fx = 0;
@@ -1372,6 +1476,158 @@ static void trip_set(mc_trip_t t)
 /* Внешняя установка защёлки — для трипов, обнаруженных вне mc.c
    (например, сброс по watchdog, который виден только при старте) */
 void mc_trip_set_external(mc_trip_t t) { trip_set(t); }
+
+/* Шаг автомата пуска. Вызывается с такта контура (~225 Гц) из
+   speed_and_limits(). Всё здесь медленное — быстрый такт АЦП не затрагивается. */
+static void mc_sl_start_step(void)
+{
+#if MC_SL_START_ENABLE
+  uint32_t now = HAL_GetTick();
+  int32_t  i, e, drpm;
+  uint32_t u;
+  uint8_t  candidate;
+
+  if (!mc_inverter_on || tq_mode || ol_mode)
+  {
+    mc_sl_reset(0u);
+    return;
+  }
+
+  if (mc_trip != TRIP_NONE)
+  {
+    mc_sl_state = MC_SL_FAULT;
+    mc_sl_i_cmd = 0;
+    return;
+  }
+
+  if (mc_sl_state == MC_SL_IDLE)
+  {
+    mc_sl_state = MC_SL_PRECHARGE;
+    mc_sl_state_ms = now;
+    mc_sl_i_cmd = 0;
+  }
+
+  /* --- Достоверность оценки модели: ток достаточен, противо-ЭДС заметна,
+     обороты выше порога, скачок оценки правдоподобен. --- */
+  i = (mc_i_meas < 0) ? -mc_i_meas : mc_i_meas;
+  u = (uint32_t)(((uint64_t)mc_duty * line_voltage * 141ULL) / 1000ULL / 100ULL);
+  e = (int32_t)u - (int32_t)(((float)i * EST_R_OHM) / (float)I_CNT_PER_A);
+
+  drpm = mc_rpm_est - mc_sl_prev_rpm;
+  if (drpm < 0) drpm = -drpm;
+  mc_sl_prev_rpm = mc_rpm_est;
+
+  candidate = (i >= MC_SL_I_VALID && e >= MC_SL_E_MIN_V &&
+               mc_rpm_est >= MC_SL_N_MIN && drpm <= MC_SL_DRPM_MAX) ? 1u : 0u;
+
+  if (candidate)
+  {
+    if (mc_sl_valid_cnt < MC_SL_VALID_N) mc_sl_valid_cnt++;
+  }
+  else mc_sl_valid_cnt = 0u;
+
+  switch (mc_sl_state)
+  {
+    case MC_SL_PRECHARGE:
+      mc_sl_i_cmd = 0;
+      if ((now - mc_sl_state_ms) >= MC_SL_PRECHARGE_MS)
+      {
+        mc_sl_state = MC_SL_RAMP;
+        mc_sl_state_ms = now;
+      }
+      break;
+
+    case MC_SL_RAMP:
+      if ((now - mc_sl_state_ms) >= MC_SL_RAMP_TIMEOUT_MS)
+      {
+        mc_sl_state = MC_SL_FAULT;
+        mc_sl_i_cmd = 0;
+        trip_set(TRIP_ENC);     /* нет отклика по скорости — мотор не стронулся */
+        break;
+      }
+
+      if (mc_sl_i_cmd < MC_SL_I_RAMP)
+      {
+        mc_sl_i_cmd += MC_SL_I_STEP;
+        if (mc_sl_i_cmd > MC_SL_I_RAMP) mc_sl_i_cmd = MC_SL_I_RAMP;
+      }
+      else
+      {
+        mc_sl_state = MC_SL_SEARCH;
+        mc_sl_state_ms = now;
+      }
+      break;
+
+    case MC_SL_SEARCH:
+      if ((now - mc_sl_state_ms) >= MC_SL_SEARCH_TIMEOUT_MS)
+      {
+        mc_sl_state = MC_SL_FAULT;
+        mc_sl_i_cmd = 0;
+        trip_set(TRIP_ENC);
+        break;
+      }
+
+      if (mc_sl_i_cmd < MC_SL_I_SEARCH)
+      {
+        mc_sl_i_cmd += MC_SL_I_STEP;
+        if (mc_sl_i_cmd > MC_SL_I_SEARCH) mc_sl_i_cmd = MC_SL_I_SEARCH;
+      }
+
+      if (mc_sl_valid_cnt >= MC_SL_VALID_N)
+      {
+        /* Передача управления без ступеньки: историю D инициализируем текущей
+           ошибкой, уставку продолжаем с фактического i_ref_slew, а интегратор
+           подбираем так, чтобы первый выход ПИД сразу был равен этой уставке. */
+        int32_t err = speed_err_dz(mc_rpm_set, mc_rpm_meas);
+        err = clamp(err, -SPEED_ERR_CLAMP, SPEED_ERR_CLAMP);
+
+        sp_err_filt_fx = TO_FX(err);
+        sp_err_prev_fx = TO_FX(err);
+        sp_ff = 0;
+        i_ff_slow = mc_i_meas;
+
+        if (ki_act > 0)
+        {
+          int32_t p = (int32_t)(((int64_t)err * kp_act * I_CNT_PER_A) / 1000000LL);
+          int32_t need = i_ref_slew - p;
+          sp_integral_fx = (int32_t)(((int64_t)need * 100000000LL) /
+                                     ((int64_t)ki_act * I_CNT_PER_A));
+          sp_integral_fx = clamp(sp_integral_fx, -2000000, 2000000);
+        }
+        else sp_integral_fx = 0;
+
+        sp_want     = i_ref_slew;
+        sp_want_pid = i_ref_slew;
+
+        mc_sl_state = MC_SL_RUN;
+        mc_sl_lost_cnt = 0u;
+      }
+      break;
+
+    case MC_SL_RUN:
+      if (!candidate)
+      {
+        if (++mc_sl_lost_cnt >= MC_SL_LOST_N)
+        {
+          /* Оценка пропала — назад в поиск, уставку не обнуляем. */
+          mc_sl_state = MC_SL_SEARCH;
+          mc_sl_state_ms = now;
+          mc_sl_i_cmd = i_ref_slew;
+          mc_sl_valid_cnt = 0u;
+          mc_sl_lost_cnt = 0u;
+        }
+      }
+      else mc_sl_lost_cnt = 0u;
+      break;
+
+    case MC_SL_FAULT:
+    case MC_SL_IDLE:
+    default:
+      mc_sl_i_cmd = 0;
+      break;
+  }
+#endif
+}
 
 /* Аппаратная авария по входу TIM1_BKIN (компаратор шунта). Вызывается из
    TIM1_BRK_IRQHandler. Ключ уже погашен железом (MOE сброшен аппаратурой),
@@ -1715,6 +1971,18 @@ static void speed_and_limits(uint32_t dt_us)
     else { boost_us = 0; boost_rest = 1000000u; }   /* 1 с остыть */
   }
   else if (err_abs < mc_rpm_set / 10) boost_us = 0;
+
+#if MC_SL_START_ENABLE
+  /* На пуске ток ограничен пусковым значением: момент не нужен, нужно
+     стронуть вал и дождаться противо-ЭДС. Форсаж здесь тоже не помогает. */
+  if (mc_sl_start_active())
+  {
+    uint32_t sl_lim = (uint32_t)MC_SL_I_MAX;
+    if (sl_lim > current_limit_set) sl_lim = current_limit_set;
+    if (lim > sl_lim) lim = sl_lim;
+  }
+#endif
+
   current_limit = lim;
 
   /* --- Защита от разгона и от обрыва энкодера ---------------------------
@@ -1877,6 +2145,10 @@ static void speed_and_limits(uint32_t dt_us)
       soft_start += ss_step;
   }
   mc_rpm_set = mc_inverter_on ? rpm_ramp : rpm_target;
+
+  /* Автомат бездатчикового пуска: на такте контура, после обновления
+     измерений и уставки. При MC_SL_START_ENABLE 0 функция пустая. */
+  mc_sl_start_step();
 
   /* --- Трассировка: пишем КАЖДЫЙ вызов контура (225 Гц) ------------------
      Телеметрия 10 Гц не видит колебаний с периодом 100..300 мс — а именно
@@ -2078,10 +2350,10 @@ static void cal_accum(uint32_t u, uint32_t i, int32_t w)
 
 /* --- Оценщик оборотов без датчика -------------------------------------
    Модель снята на стенде против энкодера: U = I*R + kФ(I)*w,
-   R = 6.0 Ом, kФ — таблица по току с линейной интерполяцией.
+   R = 6.0 Ом (EST_R_OHM объявлен выше — им пользуется и автомат пуска),
+   kФ — таблица по току с линейной интерполяцией.
    Ниже EST_I_MIN поток мал, деление шумит — оценка отдаётся нулём
    (выше по коду это значит «нет достоверных оборотов»). */
-#define EST_R_OHM   6.0f
 #define EST_I_MIN   0.35f
 
 /* Шумы одномерного фильтра Калмана, (об/мин)^2. Q — насколько быстро
@@ -2769,6 +3041,19 @@ void mc_task(void)
         }
       }
 
+#if MC_SL_START_ENABLE
+      /* На пуске моментом управляет автомат, а не ПИД: уставка тока
+         задаётся ступенями mc_sl_i_cmd, slew и контур тока работают штатно.
+         Интеграл держим в нуле — он начнёт копиться только после передачи. */
+      if (mc_sl_start_active())
+      {
+        sp_want     = mc_sl_i_cmd;
+        sp_want_pid = mc_sl_i_cmd;
+        sp_ff       = 0;
+        sp_integral_fx = 0;
+      }
+#endif
+
       int32_t dslew = sp_want - i_ref_slew;
       /* В бездатчиковом режиме уставку ведём втрое медленнее: быстрые
          ступеньки тока и давали те самые «подгазовки» (по записи скачки
@@ -2791,7 +3076,20 @@ void mc_task(void)
       }
 
       tq_ref_ramp = mc_i_meas;   /* бесшовный переход в тягу */
-      tq_hold_us = 0;    }
+      tq_hold_us = 0;
+    }
+
+#if MC_SL_START_ENABLE
+    /* PRECHARGE: мост закрыт, ток ноль, ждём начала разгона. */
+    if (mc_sl_state == MC_SL_PRECHARGE)
+    {
+      mc_i_ref = 0;
+      mc_duty = 0;
+      ci_integral_fx = 0;
+      pwm_apply(0);
+      continue;
+    }
+#endif
 
     /* --- 2. потолок ШИМ: soft-start + окно пуска --- */
     int32_t duty_max = PWM_MAX;
