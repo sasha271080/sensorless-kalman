@@ -1292,17 +1292,15 @@ static uint16_t mc_sl_valid_cnt = 0;
 static uint16_t mc_sl_lost_cnt = 0;
 static int32_t  mc_sl_prev_rpm = 0;
 
+#if MC_SL_START_ENABLE
 /* Идёт пуск (управление моментом у автомата, а не у ПИД). */
 static uint8_t mc_sl_start_active(void)
 {
-#if MC_SL_START_ENABLE
   return (mc_sl_state == MC_SL_PRECHARGE ||
           mc_sl_state == MC_SL_RAMP ||
           mc_sl_state == MC_SL_SEARCH) ? 1u : 0u;
-#else
-  return 0u;
-#endif
 }
+#endif
 
 /* Сброс автомата. start_request = 1 — начинать пуск (вызывается из
    control_reset при старте), 0 — просто вернуть в покой. */
