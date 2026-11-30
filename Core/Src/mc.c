@@ -2159,6 +2159,11 @@ static void speed_and_limits(uint32_t dt_us)
 
     rpm_target = rpm_virt_sw ? (int32_t)rpm_virt
                  : (int32_t)(rpm_lo + ((mc_pot_raw * (rpm_hi - rpm_lo)) / (ADC_FULL - 80)));  /* ручка оборотов доходит до 4015 отсчётов, а не до 4095: иначе верх задания недодаёт ~2 % */
+    /* Край ручки даёт до 4095 отсчётов при делении на 4015 — задание может
+       выйти за rpm_hi примерно на 2 %. Ограничиваем сразу: рампа в следующем
+       такте клампится, а согласование в передаче автомата — нет, и уставка
+       могла бы оказаться выше потолка. */
+    rpm_target = clamp(rpm_target, (int32_t)rpm_lo, (int32_t)rpm_hi);
 
     if (rpm_ramp + (int32_t)ramp_step_up < rpm_target)
       rpm_ramp += (int32_t)ramp_step_up;
